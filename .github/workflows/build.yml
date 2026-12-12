@@ -393,21 +393,6 @@ jobs:
           merge-multiple: true
       - name: Build IPA
         run: tools/build-ipa.sh
-      - name: Encrypt for the local recipient
-        run: |
-          set -euo pipefail
-          cd dist
-          shasum -a 256 Madeira.ipa | tee SHA256.txt
-          openssl smime -encrypt -binary -aes256 -in Madeira.ipa -outform DER -out Madeira.ipa.enc ../recipe/recipient.pem
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Madeira-VA48
-          retention-days: 3
-          path: |
-            dist/Madeira.ipa.enc
-            dist/SHA256.txt
-          if-no-files-found: error
-          compression-level: 0
       - name: Verify compiled VA48 and requested entitlements
         run: |
           set -euxo pipefail
@@ -429,3 +414,14 @@ jobs:
               print(key,ent.get(key))
               assert ent.get(key)==True,key
           PY
+      - name: Generate SHA-256
+        run: cd dist && shasum -a 256 Madeira.ipa | tee SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Madeira-VA48
+          retention-days: 3
+          path: |
+            dist/Madeira.ipa
+            dist/SHA256.txt
+          if-no-files-found: error
+          compression-level: 0
