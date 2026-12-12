@@ -393,17 +393,9 @@ jobs:
           merge-multiple: true
       - name: Build IPA
         run: tools/build-ipa.sh
-      - name: Check IPA and encrypt for the local recipient
+      - name: Encrypt for the local recipient
         run: |
           set -euo pipefail
-          unzip -tq dist/Madeira.ipa
-          unzip -q dist/Madeira.ipa -d "$RUNNER_TEMP/check"
-          app="$RUNNER_TEMP/check/Payload/Madeira.app"
-          LC_ALL=C grep -aFq '[va48] held' "$app/Madeira"
-          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/entitlements.plist"
-          for key in get-task-allow com.apple.developer.kernel.extended-virtual-addressing com.apple.developer.kernel.increased-memory-limit; do
-            test "$(/usr/libexec/PlistBuddy -c "Print :$key" "$RUNNER_TEMP/entitlements.plist")" = true
-          done
           cd dist
           shasum -a 256 Madeira.ipa | tee SHA256.txt
           openssl smime -encrypt -binary -aes256 -in Madeira.ipa -outform DER -out Madeira.ipa.enc ../recipe/recipient.pem
@@ -416,3 +408,24 @@ jobs:
             dist/SHA256.txt
           if-no-files-found: error
           compression-level: 0
+      - name: Verify compiled VA48 and requested entitlements
+        run: |
+          set -euxo pipefail
+          unzip -q dist/Madeira.ipa -d "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Payload/Madeira.app"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/entitlements.plist"
+          python3 - "$app" "$RUNNER_TEMP/entitlements.plist" <<'PY'
+          from pathlib import Path
+          import sys,plistlib
+          app=Path(sys.argv[1])
+          matches=[]
+          for f in [Path('build/ntdll-unix/virtual_ios.c'),Path('app/Madeira/libntdll_unix.a'),app/'Madeira',*app.glob('*.dylib')]:
+              data=f.read_bytes()
+              print(f,len(data),data.count(b'[va48]'),data.count(b'[jumbo-hold]'))
+              if f.parent==app and b'[va48] held' in data and b'[va48] Wine mapping status' in data: matches.append(f)
+          assert matches,'missing VA48 in executable and dynamic libraries'
+          ent=plistlib.loads(Path(sys.argv[2]).read_bytes())
+          for key in ['get-task-allow','com.apple.developer.kernel.extended-virtual-addressing','com.apple.developer.kernel.increased-memory-limit']:
+              print(key,ent.get(key))
+              assert ent.get(key)==True,key
+          PY
