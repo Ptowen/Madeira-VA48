@@ -1,0 +1,98 @@
+diff --git a/build/ntdll-unix/virtual_ios.c b/build/ntdll-unix/virtual_ios.c
+index 06cd0d1..9e28b80 100644
+--- a/build/ntdll-unix/virtual_ios.c
++++ b/build/ntdll-unix/virtual_ios.c
+@@ -2462,6 +2462,48 @@ static size_t    ios_jumbo_hold_min;
+ 
+ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags );
+ 
++/* VA48: opt-in early reservation for a single UE pool. Never replace a mapping.
++ * Keep the bottom 8 GiB of the high band for FEX and the top 4 GiB for Wine.
++ * Also consider the low band if the host allocator has left it available. */
++static void ios_va48_early(void)
++{
++    const uint64_t gb = 1ULL << 30, need = 48 * gb;
++    task_vm_info_data_t vmi = {0};
++    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++    uint64_t ceiling, lo, hi, base;
++    unsigned band, tries = 0;
++    if (ios_jumbo_hold_size || madeira_cfg_int("jumbo-mb",0) != 49152 ||
++        madeira_cfg_int("jumbo-keep-mb",0) != 49152) return;
++    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &count) != KERN_SUCCESS ||
++        !vmi.max_address) {
++        dprintf(2,"[va48] no task ceiling; using stock path\n");
++        return;
++    }
++    ceiling = vmi.max_address;
++    if (ceiling > 512 * gb) ceiling = 512 * gb;
++    for (band = 0; band < 2; ++band) {
++        lo = (band ? 4 : 456) * gb;
++        hi = band && ceiling > 64 * gb ? 64 * gb : ceiling;
++        if (!band && hi >= 4 * gb) hi -= 4 * gb;
++        if (hi < lo + need) continue;
++        for (base = (hi - need) & ~65535ULL; base >= lo; base -= 64ULL << 20) {
++            mach_vm_address_t a = base;
++            ++tries;
++            if (mach_vm_map(mach_task_self(), &a, need, 0, VM_FLAGS_FIXED,
++                            MEMORY_OBJECT_NULL, 0, 0, PROT_NONE, VM_PROT_ALL,
++                            VM_INHERIT_COPY) != KERN_SUCCESS) continue;
++            ios_jumbo_hold_base = (uintptr_t)a;
++            ios_jumbo_hold_size = ios_jumbo_hold_min = ios_jumbo_hold_keep = need;
++            dprintf(2,"[va48] held 49152 MiB at 0x%llx after %u attempts\n",
++                    (unsigned long long)a,tries);
++            return;
++        }
++    }
++    dprintf(2,"[va48] no full window ceiling=0x%llx tries=%u; using stock path\n",
++            (unsigned long long)ceiling,tries);
++}
++
++
+ void ios_jumbo_holdback_init( void )
+ {
+     static int done;
+@@ -2564,7 +2606,7 @@ static uintptr_t ios_jumbo_holdback_take( size_t size )
+              "request\n", (unsigned long long)base,
+              (unsigned long long)ios_jumbo_hold_size >> 20,
+              (unsigned long long)size >> 20 );
+-    munmap( (void *)base, ios_jumbo_hold_size );
++    if (munmap( (void *)base, ios_jumbo_hold_size ) != 0) return 0;
+     ios_va_release_note();
+     ios_jumbo_hold_base = 0;
+     ios_jumbo_hold_size = 0;
+@@ -27484,6 +27526,7 @@ void virtual_init(void)
+     /* ml749: unconditional -- this must be present in the log of the run that
+      * FAILS, and a failing run is exactly when nobody thought to arm a flag. */
+     ios_va_profile( "post-limit" );
++    ios_va48_early();
+ #else
+     host_addr_space_limit = address_space_limit;
+ #endif
+@@ -32980,6 +33023,27 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+          * TEBs, stacks, EC bitmap) clusters at the TOP of that space. */
+         if (!*ret && *size_ptr >= 0x40000000 && (type & MEM_RESERVE) && !limit)
+         {
++            /* VA48: consume an exact, unhinted top-down reserve before the full
++             * search. Wine must register the entire view or retry normally. */
++            if (*size_ptr == (48ULL << 30) && ios_jumbo_hold_min == (48ULL << 30) &&
++                type == (MEM_RESERVE | MEM_TOP_DOWN) && protect == PAGE_NOACCESS)
++            {
++                uintptr_t hb = ios_jumbo_holdback_take(*size_ptr);
++                if (hb)
++                {
++                    void *addr48 = (void *)hb;
++                    SIZE_T size48 = *size_ptr;
++                    st = allocate_virtual_memory(&addr48, &size48, type, protect, 0, 0, 0, 0);
++                    dprintf(2, "[va48] Wine mapping status=0x%x size=%llu MiB\n",
++                            (unsigned)st, (unsigned long long)(size48 >> 20));
++                    if (!st)
++                    {
++                        *ret = addr48;
++                        *size_ptr = size48;
++                        return STATUS_SUCCESS;
++                    }
++                }
++            }
+             /* ml92 (task #35) MEASURED, replacing two generations of guesses.
+              * The original target was [256G,480G) — written before the GPU
+              * carveout was known, and 192GB of it is carveout, so it could
